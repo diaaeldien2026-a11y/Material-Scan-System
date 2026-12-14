@@ -88,15 +88,31 @@
   .modal-bg.show{display:flex;}
   .modal{background:var(--panel);border:1px solid var(--line);border-radius:14px 14px 0 0;width:100%;max-width:480px;padding:20px 18px 26px;max-height:92vh;overflow-y:auto;}
   .modal h3{margin:0 0 14px;font-size:15px;}
+  #loginScreen{position:fixed;inset:0;background:var(--bg);z-index:30;display:flex;align-items:center;justify-content:center;padding:24px;}
+  #loginScreen.hide{display:none;}
+  #loginBox{width:100%;max-width:320px;}
+  #pinInput{-webkit-text-security:disc;text-align:center;font-size:24px;letter-spacing:6px;}
+  #loginMsg{color:var(--fail);min-height:1.5em;margin-top:10px;}
+  #switchBtn{width:auto;padding:8px 12px;font-size:12px;}
 </style>
 </head>
 <body>
+<div id="loginScreen">
+  <div id="loginBox">
+    <label for="pinInput">Enter your PIN / أدخل الرقم السري</label>
+    <input type="text" id="pinInput" inputmode="numeric" maxlength="6" autocomplete="off">
+    <button class="btn btn-primary" id="loginBtn">Sign in / دخول</button>
+    <p class="hint" id="loginMsg"></p>
+  </div>
+</div>
+
 <div id="app">
   <header>
     <div class="brand">
       <div class="brand-mark"></div>
       <div class="brand-text"><h1>Material Verify</h1><p id="statusLine">live mode</p></div>
     </div>
+    <button class="btn btn-secondary" id="switchBtn">Switch user</button>
   </header>
 
   <nav>
@@ -194,11 +210,11 @@
 
 <script>
 // ---------- persistence (per phone; safe if storage is unavailable) ----------
-const DEFAULT_ENDPOINT = 'https://material-verify-backend-rztochfei-material-verify.vercel.app/api/verify';
+const DEFAULT_ENDPOINT = 'https://material-verify-backend.vercel.app/api/verify';
 function load(k, d){ try{ const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); }catch(e){ return d; } }
 function save(k, v){ try{ localStorage.setItem(k, JSON.stringify(v)); }catch(e){} }
 
-let endpoint   = load('mv_endpoint', DEFAULT_ENDPOINT);
+let endpoint   = load('mv_endpoint2', DEFAULT_ENDPOINT);
 let demoMode   = load('mv_demo', false);
 let strictMode = load('mv_strict', true);
 let materials  = load('mv_materials', []);
@@ -221,8 +237,8 @@ document.querySelectorAll('.tab-btn').forEach(btn => btn.addEventListener('click
 
 // ---------- settings ----------
 $('endpointInput').value = endpoint;
-$('endpointInput').addEventListener('input', e => { endpoint = e.target.value.trim(); save('mv_endpoint', endpoint); });
-$('defaultEndpointBtn').addEventListener('click', () => { endpoint = DEFAULT_ENDPOINT; $('endpointInput').value = endpoint; save('mv_endpoint', endpoint); });
+$('endpointInput').addEventListener('input', e => { endpoint = e.target.value.trim(); save('mv_endpoint2', endpoint); });
+$('defaultEndpointBtn').addEventListener('click', () => { endpoint = DEFAULT_ENDPOINT; $('endpointInput').value = endpoint; save('mv_endpoint2', endpoint); });
 $('strictToggle').classList.toggle('on', strictMode);
 $('demoToggle').classList.toggle('on', demoMode);
 $('strictToggle').addEventListener('click', () => { strictMode = !strictMode; $('strictToggle').classList.toggle('on', strictMode); save('mv_strict', strictMode); });
@@ -236,7 +252,7 @@ function updateBadge(){
 // ---------- camera helpers ----------
 async function startStream(videoEl){
   const s = await navigator.mediaDevices.getUserMedia({
-    video: { facingMode: { ideal: 'environment' } }, audio: false
+    video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false
   });
   videoEl.srcObject = s;
   try{ await s.getVideoTracks()[0].applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); }catch(e){}
@@ -372,6 +388,64 @@ function analyze(expected, text){
   return { exact: best.similarity >= 0.999, similarity: best.similarity, line: best.line };
 }
 
+// ---------- sign in, auto sign-out, scan log ----------
+const IDLE_MS = 10 * 60 * 1000;
+let user = null, lastActive = Date.now(); // the PIN stays in memory only
+const LOGIN_ERRORS = { wrong_pin: 'Wrong PIN / رقم غير صحيح', locked: 'Too many wrong PINs. Wait 5 minutes. / انتظر ٥ دقائق', duplicate_pin: 'Two people share this PIN. Tell the admin.' };
+
+async function post(payload){
+  const ctrl = new AbortController(), timer = setTimeout(() => ctrl.abort(), 28000);
+  try{
+    const resp = await fetch(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal: ctrl.signal });
+    const d = await resp.json().catch(() => ({}));
+    if(!resp.ok) throw new Error(LOGIN_ERRORS[d.error] || d.detail || d.error || ('server error ' + resp.status));
+    return d;
+  }catch(err){
+    if(err.name === 'AbortError') throw new Error('Request timed out. Try again.');
+    if(err instanceof TypeError) throw new Error('Network error. Check the connection.');
+    throw err;
+  }finally{ clearTimeout(timer); }
+}
+async function signIn(){
+  const pin = $('pinInput').value.trim();
+  if(!pin || $('loginBtn').disabled) return;
+  $('loginBtn').disabled = true; $('loginMsg').textContent = 'Checking…';
+  try{
+    const d = await post({ action: 'login', pin });
+    user = { pin, name: d.name, role: d.role }; lastActive = Date.now();
+    const admin = String(d.role).toLowerCase() === 'admin';
+    // only an Admin can change settings; everyone else always scans live and strict
+    document.querySelector('[data-screen="settings"]').style.display = admin ? '' : 'none';
+    if(!admin){ demoMode = false; strictMode = true; endpoint = DEFAULT_ENDPOINT; }
+    else { demoMode = load('mv_demo', false); strictMode = load('mv_strict', true); }
+    $('demoToggle').classList.toggle('on', demoMode); $('strictToggle').classList.toggle('on', strictMode);
+    updateBadge(); $('statusLine').textContent = d.name + (demoMode ? ' (demo)' : '');
+    $('loginScreen').classList.add('hide'); $('loginMsg').textContent = '';
+  }catch(err){ $('loginMsg').textContent = err.message; }
+  $('pinInput').value = ''; $('loginBtn').disabled = false;
+}
+function signOut(){
+  user = null;
+  resetAll(); closeModal();
+  [stream, bagStream].forEach(stopStream); stream = bagStream = null;
+  ['video', 'bagVideo', 'scanGuide', 'torchBtn'].forEach(id => $(id).style.display = 'none');
+  $('cameraEmpty').style.display = $('bagCameraEmpty').style.display = 'flex';
+  $('captureBtn').disabled = $('captureBagBtn').disabled = true;
+  document.querySelector('[data-screen="scan"]').click();
+  $('loginScreen').classList.remove('hide'); $('pinInput').focus();
+}
+$('loginBtn').addEventListener('click', signIn);
+$('pinInput').addEventListener('keydown', e => { if(e.key === 'Enter') signIn(); });
+$('switchBtn').addEventListener('click', signOut);
+function checkIdle(){ if(user && Date.now() - lastActive >= IDLE_MS) signOut(); }
+['pointerdown', 'keydown'].forEach(ev => document.addEventListener(ev, () => { checkIdle(); lastActive = Date.now(); }, true));
+setInterval(checkIdle, 15000);
+
+async function logScan(who, entry){
+  try{ await post({ action: 'log', pin: who.pin, ...entry }); }
+  catch(err){ if(user === who) $('resultPanel').insertAdjacentHTML('beforeend', `<p class="hint">⚠ This scan was NOT logged: ${esc(err.message)}</p>`); }
+}
+
 // ---------- OCR calls ----------
 async function callBackend(dataUrl, expected){
   if(!endpoint) throw new Error('No backend endpoint set — open Settings.');
@@ -379,14 +453,14 @@ async function callBackend(dataUrl, expected){
   const timer = setTimeout(() => ctrl.abort(), 25000);
   let resp;
   try{
-    resp = await fetch(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ image: dataUrl, expected }), signal: ctrl.signal });
+    resp = await fetch(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pin: user.pin, image: dataUrl, expected }), signal: ctrl.signal });
   }catch(err){
     if(err.name === 'AbortError') throw new Error('Request timed out — try again on a stronger connection.');
     throw new Error('Network error reaching the backend — check your connection and the endpoint in Settings.');
   }finally{
     clearTimeout(timer);
   }
-  if(!resp.ok){ let d = {}; try{ d = await resp.json(); }catch(e){} throw new Error(d.detail || d.error || ('server error ' + resp.status)); }
+  if(!resp.ok){ let d = {}; try{ d = await resp.json(); }catch(e){} throw new Error(LOGIN_ERRORS[d.error] || d.detail || d.error || ('server error ' + resp.status)); }
   return resp.json();
 }
 async function demoOCR(expected){
@@ -401,6 +475,7 @@ async function demoOCR(expected){
 $('captureBtn').addEventListener('click', async () => {
   const num = $('materialInput').value.trim();
   if(!num){ showFail('Enter a material number before capturing.'); return; }
+  const who = user; if(!who) return;
   const btn = $('captureBtn'); btn.disabled = true;
   try{
     btn.textContent = 'Hold steady…';
@@ -409,11 +484,16 @@ $('captureBtn').addEventListener('click', async () => {
     const dataUrl = encodeJpeg(frame);
     btn.textContent = 'Reading label…';
     const out = demoMode ? await demoOCR(num) : await callBackend(dataUrl, num);
-    renderResult(num, out, dataUrl);
+    if(user !== who){ btn.textContent = 'Capture & check'; return; } // signed out meanwhile
+    const r = renderResult(num, out, dataUrl);
+    if(!demoMode) logScan(who, { material: num, result: r.pass ? 'Confirmed' : 'Not confirmed', closest: r.line, matchPct: r.pct, inList: out.isKnownMaterial });
   }catch(err){
-    showFail('Could not read label: ' + err.message);
+    if(user === who){
+      showFail('Could not read label: ' + err.message);
+      if(!demoMode) logScan(who, { material: num, result: 'Read error', note: err.message });
+    }
   }
-  btn.disabled = false; btn.textContent = 'Capture & check';
+  btn.disabled = !stream; btn.textContent = 'Capture & check';
 });
 
 function showFail(msg){
@@ -440,6 +520,7 @@ function renderResult(num, out, thumbUrl){
     $('bagStep').style.display = 'none';
     $('resultPanel').innerHTML = `<div class="result-panel fail"><div class="result-status"><span class="dot"></span>Not confirmed — rescan required</div>${rows}<button class="btn btn-primary" data-act="rescan">Rescan</button></div>`;
   }
+  return { pass, pct, line: a.line };
 }
 function rescan(){ $('resultPanel').innerHTML = ''; $('bagStep').style.display = 'none'; $('bagResultPanel').innerHTML = ''; }
 function resetAll(){ rescan(); $('materialInput').value = ''; currentMaterialNumber = null; $('materialInput').focus(); }
@@ -572,6 +653,7 @@ $('saveAddBtn').addEventListener('click', () => {
 });
 
 updateBadge();
+$('pinInput').focus();
 </script>
 </body>
 </html>
