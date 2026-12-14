@@ -24,7 +24,17 @@ export default async function handler(req, res) {
   if (req.method !== 'POST') return res.status(405).json({ error: 'Use POST' });
 
   try {
-    const { image, expected } = req.body; // image = base64 data URL, expected = material number
+    const { action, pin, image, expected } = req.body; // image = base64 data URL, expected = material number
+
+    // scan log: the script checks the PIN and writes the row
+    if (action === 'log') {
+      const { material, result, closest, matchPct, inList, note } = req.body;
+      return reply(res, await callScript('log', { pin, material, result, closest, matchPct, inList, note }));
+    }
+    // sign in, and the gate in front of OCR: no valid PIN, no scan
+    const auth = await callScript('login', { pin });
+    if (action === 'login' || !auth.ok) return reply(res, auth);
+
     if (!image || !expected) {
       return res.status(400).json({ error: 'Missing image or expected material number.' });
     }
@@ -47,6 +57,21 @@ export default async function handler(req, res) {
     console.error(err);
     return res.status(500).json({ error: 'OCR or Sheets lookup failed.', detail: err.message });
   }
+}
+
+async function callScript(action, payload) {
+  const { APPS_SCRIPT_URL, APPS_SCRIPT_SECRET } = process.env;
+  if (!APPS_SCRIPT_URL || !APPS_SCRIPT_SECRET) throw new Error('APPS_SCRIPT_URL or APPS_SCRIPT_SECRET is missing in Vercel.');
+  const resp = await fetch(APPS_SCRIPT_URL, { method: 'POST', body: JSON.stringify({ ...payload, action, secret: APPS_SCRIPT_SECRET }) });
+  let data;
+  try { data = await resp.json(); } catch (e) { throw new Error('Scan log service gave no valid answer. Check APPS_SCRIPT_URL.'); }
+  if (data.error === 'unauthorized') throw new Error('APPS_SCRIPT_SECRET does not match SHARED_SECRET.');
+  if (data.error === 'server_error') throw new Error('Scan log script error. Check the sheet tabs.');
+  return data;
+}
+
+function reply(res, data) {
+  return res.status(data.ok ? 200 : 401).json(data);
 }
 
 async function runOcrSpace(imageDataUrl) {
