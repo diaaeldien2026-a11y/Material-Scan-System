@@ -164,6 +164,7 @@
     <!-- MATERIALS -->
     <section class="screen" id="screen-materials">
       <button class="btn btn-primary" id="addMaterialBtn" style="margin-bottom:16px;">+ Add reference bag photos</button>
+      <button class="btn btn-secondary" id="migrateBtn" style="margin-bottom:16px;display:none;">Upload this device's old photos to the shared list</button>
       <div id="materialsList"></div>
     </section>
 
@@ -217,7 +218,7 @@ function save(k, v){ try{ localStorage.setItem(k, JSON.stringify(v)); }catch(e){
 let endpoint   = load('mv_endpoint2', DEFAULT_ENDPOINT);
 let demoMode   = load('mv_demo', false);
 let strictMode = load('mv_strict', true);
-let materials  = load('mv_materials', []);
+let materials  = []; // shared reference photos, loaded from the private sheet after sign-in
 
 const $ = id => document.getElementById(id);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -416,16 +417,19 @@ async function signIn(){
     const admin = String(d.role).toLowerCase() === 'admin';
     // only an Admin can change settings; everyone else always scans live and strict
     document.querySelector('[data-screen="settings"]').style.display = admin ? '' : 'none';
+    document.querySelector('[data-screen="materials"]').style.display = admin ? '' : 'none';
+    $('migrateBtn').style.display = (admin && load('mv_materials', []).length) ? '' : 'none';
     if(!admin){ demoMode = false; strictMode = true; endpoint = DEFAULT_ENDPOINT; }
     else { demoMode = load('mv_demo', false); strictMode = load('mv_strict', true); }
     $('demoToggle').classList.toggle('on', demoMode); $('strictToggle').classList.toggle('on', strictMode);
     updateBadge(); $('statusLine').textContent = d.name + (demoMode ? ' (demo)' : '');
     $('loginScreen').classList.add('hide'); $('loginMsg').textContent = '';
+    loadRefs();
   }catch(err){ $('loginMsg').textContent = err.message; }
   $('pinInput').value = ''; $('loginBtn').disabled = false;
 }
 function signOut(){
-  user = null;
+  user = null; materials = []; renderMaterials();
   resetAll(); closeModal();
   [stream, bagStream].forEach(stopStream); stream = bagStream = null;
   ['video', 'bagVideo', 'scanGuide', 'torchBtn'].forEach(id => $(id).style.display = 'none');
@@ -440,6 +444,35 @@ $('switchBtn').addEventListener('click', signOut);
 function checkIdle(){ if(user && Date.now() - lastActive >= IDLE_MS) signOut(); }
 ['pointerdown', 'keydown'].forEach(ev => document.addEventListener(ev, () => { checkIdle(); lastActive = Date.now(); }, true));
 setInterval(checkIdle, 15000);
+
+async function loadRefs(){
+  if(!user) return;
+  try{ const r = await post({ action: 'refs_list', pin: user.pin, thumbs: String(user.role).toLowerCase() === 'admin' }); materials = r.materials || []; }
+  catch(err){ materials = []; $('statusLine').textContent = '⚠ Bag references not loaded'; }
+  renderMaterials();
+}
+async function pushMaterial(m, oldNumber){
+  try{
+    if(oldNumber && fold(oldNumber) !== fold(m.number)) await post({ action: 'refs_save', pin: user.pin, number: oldNumber, photos: [] });
+    await post({ action: 'refs_save', pin: user.pin, number: m.number, name: m.name, photos: m.photos.map(p => ({ signature: p.signature, thumb: p.url })) });
+    return true;
+  }catch(err){ alert('Not saved: ' + err.message); loadRefs(); return false; }
+}
+function toThumb(url){
+  return new Promise(res => { const im = new Image(); im.onload = () => { const k = 96 / Math.max(im.width, im.height), c = document.createElement('canvas');
+    c.width = Math.round(im.width * k); c.height = Math.round(im.height * k); c.getContext('2d').drawImage(im, 0, 0, c.width, c.height); res(c.toDataURL('image/jpeg', 0.6)); }; im.onerror = () => res(''); im.src = url; });
+}
+$('migrateBtn').addEventListener('click', async () => {
+  const old = load('mv_materials', []); $('migrateBtn').disabled = true; $('migrateBtn').textContent = 'Uploading…';
+  try{
+    for(const m of old){
+      const photos = [];
+      for(const p of m.photos) photos.push({ signature: p.signature, thumb: await toThumb(p.url) });
+      await post({ action: 'refs_save', pin: user.pin, number: m.number, name: m.name, photos });
+    }
+    save('mv_materials', []); $('migrateBtn').style.display = 'none'; loadRefs();
+  }catch(err){ alert('Upload failed: ' + err.message); $('migrateBtn').disabled = false; $('migrateBtn').textContent = 'Try again'; }
+});
 
 async function logScan(who, entry){
   try{ await post({ action: 'log', pin: who.pin, ...entry }); }
@@ -516,6 +549,7 @@ function renderResult(num, out, thumbUrl){
     currentMaterialNumber = num;
     $('resultPanel').innerHTML = `<div class="result-panel pass"><div class="result-status"><span class="dot"></span>Confirmed</div>${rows}<button class="btn btn-secondary" data-act="next">Done — next material</button></div>`;
     $('bagStep').style.display = 'block'; $('bagResultPanel').innerHTML = '';
+    showBagCamera(); $('bagStep').scrollIntoView({ behavior: 'smooth' });
   }else{
     $('bagStep').style.display = 'none';
     $('resultPanel').innerHTML = `<div class="result-panel fail"><div class="result-status"><span class="dot"></span>Not confirmed — rescan required</div>${rows}<button class="btn btn-primary" data-act="rescan">Rescan</button></div>`;
@@ -533,7 +567,13 @@ $('resetBtn').addEventListener('click', resetAll);
 
 // ---------- step 2: bag appearance (informational only) ----------
 const bagVideo = $('bagVideo'), bagCanvas = $('bagCanvas');
+function showBagCamera(){ // step 2 reuses the camera that is already running
+  if(!(stream && stream.active)) return false;
+  bagVideo.srcObject = stream; bagVideo.style.display = 'block'; $('bagCameraEmpty').style.display = 'none';
+  $('captureBagBtn').disabled = false; $('startBagCamBtn').textContent = 'Restart camera'; return true;
+}
 $('startBagCamBtn').addEventListener('click', async () => {
+  if(showBagCamera()) return;
   stopStream(bagStream);
   try{
     bagStream = await startStream(bagVideo);
@@ -589,7 +629,9 @@ function renderMaterials(){
 }
 $('materialsList').addEventListener('click', e => {
   if(e.target.classList.contains('mat-remove')){
-    materials.splice(+e.target.dataset.idx, 1); save('mv_materials', materials); renderMaterials(); return;
+    const m = materials[+e.target.dataset.idx];
+    if(!confirm('Remove all reference photos of ' + m.number + '?')) return;
+    pushMaterial({ number: m.number, name: '', photos: [] }).then(() => loadRefs()); return;
   }
   if(e.target.classList.contains('mat-edit')){
     editingIndex = +e.target.dataset.idx;
@@ -623,17 +665,19 @@ photoGrid.addEventListener('click', async e => {
   }
 });
 snapBtn.addEventListener('click', () => {
-  const vw = modalVideo.videoWidth || 640, vh = modalVideo.videoHeight || 480, k = Math.min(1, 320 / Math.max(vw, vh));
+  const vw = modalVideo.videoWidth || 640, vh = modalVideo.videoHeight || 480, k = Math.min(1, 96 / Math.max(vw, vh));
   const c = document.createElement('canvas'); c.width = Math.round(vw * k); c.height = Math.round(vh * k);
   c.getContext('2d').drawImage(modalVideo, 0, 0, c.width, c.height);
   newMatPhotos.push({ url: c.toDataURL('image/jpeg', 0.6), signature: colorSignature(c) });
   renderPhotoGrid();
 });
-$('saveAddBtn').addEventListener('click', () => {
+$('saveAddBtn').addEventListener('click', async () => {
+  let oldNum = null;
   const number = $('newMatNumber').value.trim(), name = $('newMatName').value.trim();
   if(!number) return;
   const entry = { number, name, photos: newMatPhotos };
   if(editingIndex >= 0){
+    oldNum = materials[editingIndex].number;
     materials[editingIndex] = entry; // deliberately editing this one — safe to overwrite
   } else {
     const clash = materials.findIndex(m => fold(m.number) === fold(number));
@@ -648,7 +692,9 @@ $('saveAddBtn').addEventListener('click', () => {
     }
     materials.push(entry);
   }
-  save('mv_materials', materials);
+  $('saveAddBtn').disabled = true;
+  await pushMaterial(entry, oldNum);
+  $('saveAddBtn').disabled = false;
   closeModal(); renderMaterials();
 });
 
