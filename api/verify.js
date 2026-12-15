@@ -31,6 +31,11 @@ export default async function handler(req, res) {
       const { material, result, closest, matchPct, inList, note } = req.body;
       return reply(res, await callScript('log', { pin, material, result, closest, matchPct, inList, note }));
     }
+    // bag reference photos: the script checks the PIN (and Admin for saving)
+    if (action === 'refs_list' || action === 'refs_save') {
+      const { thumbs, number, name, photos } = req.body;
+      return reply(res, await callScript(action, { pin, thumbs, number, name, photos }));
+    }
     // sign in, and the gate in front of OCR: no valid PIN, no scan
     const auth = await callScript('login', { pin });
     if (action === 'login' || !auth.ok) return reply(res, auth);
